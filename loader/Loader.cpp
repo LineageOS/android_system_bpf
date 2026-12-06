@@ -16,19 +16,23 @@
 
 #define LOG_TAG "BpfLoader"
 
+#include <dirent.h>
+#include <elf.h>
+#include <fcntl.h>
 #include <linux/bpf.h>
-#include <linux/elf.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "BpfSyscallWrappers.h"
+#include "bpf/ElfObject.h"
 #include "bpf/BpfUtils.h"
 #include "bpf_map_def.h"
 #include "include/libbpf_android.h"
 
 #include <algorithm>
-#include <fstream>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -40,9 +44,8 @@
 using android::base::EndsWith;
 using android::base::StartsWith;
 using android::base::unique_fd;
-using std::ifstream;
-using std::ios;
 using std::optional;
+using std::span;
 using std::strerror;
 using std::string;
 using std::vector;
@@ -59,260 +62,87 @@ static string pathToObjName(const string& path) {
     return filename.substr(0, filename.find_last_of('.'));
 }
 
-typedef struct {
+struct codeSection {
     enum bpf_prog_type type;
     string name;
     vector<char> data;
-    vector<char> rel_data;
+    span<const Elf64_Rel> rel_data;
     optional<struct bpf_prog_def> prog_def;
 
-    unique_fd prog_fd; // fd after loading
-} codeSection;
+    unique_fd prog_fd;  // fd after loading
+};
 
-static bool readElfHeader(ifstream& elfFile, Elf64_Ehdr* eh) {
-    elfFile.seekg(0);
-    if (elfFile.fail()) return false;
-    if (!elfFile.read((char*)eh, sizeof(*eh))) return false;
-    return true;
-}
 
-// Reads all section header tables into an Shdr array
-static bool readSectionHeadersAll(ifstream& elfFile, vector<Elf64_Shdr>& shTable) {
-    Elf64_Ehdr eh;
+static bool readCodeSections(const ElfObject& elfObj, vector<codeSection>& cs) {
+    size_t entries = elfObj.SHsize();
 
-    if (!readElfHeader(elfFile, &eh)) return false;
+    span<const struct bpf_prog_def> pd;
+    if (!elfObj.readSectionByName("progs", pd)) return false;
+    vector<const char*> progDefNames;
+    if (!pd.empty() && !elfObj.getSectionSymNames("progs", progDefNames)) return false;
 
-    elfFile.seekg(eh.e_shoff);
-    if (elfFile.fail()) return false;
-
-    // Read shdr table entries
-    shTable.resize(eh.e_shnum);
-
-    if (!elfFile.read((char*)shTable.data(), eh.e_shnum * eh.e_shentsize)) return false;
-
-    return true;
-}
-
-// Read a section by its index - for ex to get sec hdr strtab blob
-static bool readSectionByIdx(ifstream& elfFile, int id, vector<char>& sec) {
-    vector<Elf64_Shdr> shTable;
-    if (!readSectionHeadersAll(elfFile, shTable)) return false;
-
-    elfFile.seekg(shTable[id].sh_offset);
-    if (elfFile.fail()) return false;
-
-    sec.resize(shTable[id].sh_size);
-    if (!elfFile.read(sec.data(), shTable[id].sh_size)) return false;
-
-    return true;
-}
-
-// Read whole section header string table
-static bool readSectionHeaderStrtab(ifstream& elfFile, vector<char>& strtab) {
-    Elf64_Ehdr eh;
-    if (!readElfHeader(elfFile, &eh)) return false;
-    if (!readSectionByIdx(elfFile, eh.e_shstrndx, strtab)) return false;
-    return true;
-}
-
-// Get name from offset in strtab
-static bool getSymName(ifstream& elfFile, int nameOff, string& name) {
-    vector<char> secStrTab;
-    if (!readSectionHeaderStrtab(elfFile, secStrTab)) return false;
-
-    if (nameOff >= (int)secStrTab.size()) return false;
-
-    name = string(secStrTab.data() + nameOff);
-    return true;
-}
-
-// Reads a full section by name - example to get the GPL license
-template <typename T>
-static int readSectionByName(const char* name, ifstream& elfFile, vector<T>& data) {
-    vector<Elf64_Shdr> shTable;
-    if (!readSectionHeadersAll(elfFile, shTable)) return -1;
-
-    vector<char> secStrTab;
-    if (!readSectionHeaderStrtab(elfFile, secStrTab)) return -1;
-
-    for (int i = 0; i < (int)shTable.size(); i++) {
-        char* secname = secStrTab.data() + shTable[i].sh_name;
-
-        if (!strcmp(secname, name)) {
-            elfFile.seekg(shTable[i].sh_offset);
-            if (elfFile.fail()) return -1;
-
-            if (shTable[i].sh_size % sizeof(T)) return -1;
-            data.resize(shTable[i].sh_size / sizeof(T));
-            if (!elfFile.read(reinterpret_cast<char*>(data.data()), shTable[i].sh_size))
-                return -1;
-
-            return 0;
-        }
-    }
-    return -2;
-}
-
-static int readSectionByType(ifstream& elfFile, int type, vector<char>& data) {
-    vector<Elf64_Shdr> shTable;
-    if (!readSectionHeadersAll(elfFile, shTable)) return -1;
-
-    for (int i = 0; i < (int)shTable.size(); i++) {
-        if ((int)shTable[i].sh_type != type) continue;
-
-        elfFile.seekg(shTable[i].sh_offset);
-        if (elfFile.fail()) return -1;
-
-        data.resize(shTable[i].sh_size);
-        if (!elfFile.read(data.data(), shTable[i].sh_size)) return -1;
-
-        return 0;
-    }
-    return -2;
-}
-
-static bool symCompare(Elf64_Sym a, Elf64_Sym b) {
-    return (a.st_value < b.st_value);
-}
-
-static int readSymTab(ifstream& elfFile, int sort, vector<Elf64_Sym>& data) {
-    vector<char> secData;
-    int ret = readSectionByType(elfFile, SHT_SYMTAB, secData);
-    if (ret) return ret;
-
-    Elf64_Sym* buf = (Elf64_Sym*)secData.data();
-    int numElems = secData.size() / sizeof(Elf64_Sym);
-    data.assign(buf, buf + numElems);
-
-    if (sort) std::sort(data.begin(), data.end(), symCompare);
-    return 0;
-}
-
-static int getSectionSymNames(ifstream& elfFile, const string& sectionName, vector<string>& names,
-                              optional<unsigned> symbolType = std::nullopt) {
-    int ret;
-    string name;
-    vector<Elf64_Sym> symtab;
-    vector<Elf64_Shdr> shTable;
-
-    ret = readSymTab(elfFile, 1 /* sort */, symtab);
-    if (ret) return ret;
-
-    // Get index of section
-    if (!readSectionHeadersAll(elfFile, shTable)) return -1;
-
-    int sec_idx = -1;
-    for (int i = 0; i < (int)shTable.size(); i++) {
-        if (!getSymName(elfFile, shTable[i].sh_name, name)) return -1;
-
-        if (!name.compare(sectionName)) {
-            sec_idx = i;
-            break;
-        }
-    }
-
-    // No section found with matching name
-    if (sec_idx == -1) {
-        ALOGW("No %s section could be found in elf object", sectionName.c_str());
-        return -1;
-    }
-
-    for (int i = 0; i < (int)symtab.size(); i++) {
-        if (symbolType.has_value() && ELF_ST_TYPE(symtab[i].st_info) != symbolType) continue;
-
-        if (symtab[i].st_shndx == sec_idx) {
-            string s;
-            if (!getSymName(elfFile, symtab[i].st_name, s)) return -1;
-            names.push_back(s);
-        }
-    }
-
-    return 0;
-}
-
-// Read a section by its index - for ex to get sec hdr strtab blob
-static int readCodeSections(ifstream& elfFile, vector<codeSection>& cs) {
-    vector<Elf64_Shdr> shTable;
-    int entries, ret = 0;
-
-    if (!readSectionHeadersAll(elfFile, shTable)) return -1;
-    entries = shTable.size();
-
-    vector<struct bpf_prog_def> pd;
-    ret = readSectionByName("progs", elfFile, pd);
-    if (ret) return ret;
-    vector<string> progDefNames;
-    ret = getSectionSymNames(elfFile, "progs", progDefNames);
-    if (!pd.empty() && ret) return ret;
-
-    for (int i = 0; i < entries; i++) {
-        string name;
-        codeSection cs_temp;
-        cs_temp.type = BPF_PROG_TYPE_UNSPEC;
-
-        if (!getSymName(elfFile, shTable[i].sh_name, name)) return -1;
+    for (size_t i = 0; i < entries; i++) {
+        const char* const name = elfObj.getStr(elfObj.SH(i).sh_name);
+        if (!name) return false;
 
         if (!StartsWith(name, "skfilter/")) continue;
 
         string oldName = name;
+        string sanitizedName = name;
 
         // convert all slashes to underscores
-        std::replace(name.begin(), name.end(), '/', '_');
+        std::replace(sanitizedName.begin(), sanitizedName.end(), '/', '_');
 
-        cs_temp.type = BPF_PROG_TYPE_SOCKET_FILTER;
-        cs_temp.name = name;
+        codeSection cs_temp = {
+            .type = BPF_PROG_TYPE_SOCKET_FILTER,
+            .name = sanitizedName,
+        };
 
-        if (!readSectionByIdx(elfFile, i, cs_temp.data)) return -1;
+        auto s = elfObj.getSectionByIdx(i);
+        if (s.empty() && elfObj.SH(i).sh_size > 0) return false;
+        cs_temp.data.assign(s.begin(), s.end());
 
-        vector<string> csSymNames;
-        ret = getSectionSymNames(elfFile, oldName, csSymNames, STT_FUNC);
-        if (ret || !csSymNames.size()) return ret;
+        vector<const char*> csSymNames;
+        if (!elfObj.getSectionSymNames(oldName.c_str(), csSymNames, STT_FUNC) || csSymNames.empty())
+            return false;
+
+        string progDefExpectedName = string(csSymNames[0]) + "_def";
         for (size_t j = 0; j < progDefNames.size(); ++j) {
-            if (!progDefNames[j].compare(csSymNames[0] + "_def")) {
+            if (progDefExpectedName == progDefNames[j]) {
                 cs_temp.prog_def = pd[j];
                 break;
             }
         }
 
         // Check for rel section
-        if (cs_temp.data.size() > 0 && i < entries) {
-            if (!getSymName(elfFile, shTable[i + 1].sh_name, name)) return -1;
+        if (cs_temp.data.size() > 0 && i + 1 < entries) {
+            const char* next_name = elfObj.getStr(elfObj.SH(i + 1).sh_name);
+            if (!next_name) return false;
 
-            if (name == (".rel" + oldName)) {
-                if (!readSectionByIdx(elfFile, i + 1, cs_temp.rel_data)) return -1;
+            if (next_name == (".rel" + oldName)) {
+                cs_temp.rel_data = elfObj.getSectionByIdx<Elf64_Rel>(i + 1);
+                if (cs_temp.rel_data.empty() && elfObj.SH(i + 1).sh_size > 0) return false;
             }
         }
 
         if (cs_temp.data.size() > 0) cs.push_back(std::move(cs_temp));
     }
-    return 0;
+    return true;
 }
 
-static int getSymNameByIdx(ifstream& elfFile, int index, string& name) {
-    vector<Elf64_Sym> symtab;
-    int ret = 0;
-
-    ret = readSymTab(elfFile, 0 /* !sort */, symtab);
-    if (ret) return ret;
-
-    if (index >= (int)symtab.size()) return -1;
-
-    if (!getSymName(elfFile, symtab[index].st_name, name)) return -1;
-    return 0;
-}
-
-static bool createMaps(const char* elfPath, ifstream& elfFile, vector<unique_fd>& mapFds) {
-    vector<struct bpf_map_def> md;
-    vector<string> mapNames;
+static bool createMaps(const char* elfPath, const ElfObject& elfObj, vector<unique_fd>& mapFds,
+                       vector<string>& mapNames) {
+    span<const struct bpf_map_def> md;
     string objName = pathToObjName(string(elfPath));
 
-    int ret = readSectionByName("maps", elfFile, md);
-    if (ret == -2) return true;  // no maps to read
-    if (ret) return false;
+    if (!elfObj.readSectionByName("maps", md)) return false;
+    if (md.empty()) return true;  // no maps to read
 
-    if (getSectionSymNames(elfFile, "maps", mapNames)) return false;
+    vector<const char*> rawMapNames;
+    if (!elfObj.getSectionSymNames("maps", rawMapNames)) return false;
+    for (const char* n : rawMapNames) mapNames.push_back(n);
 
-    for (int i = 0; i < (int)mapNames.size(); i++) {
+    for (size_t i = 0; i < mapNames.size(); i++) {
         if (md[i].zero != 0) abort();
 
         if (kernelVer < md[i].min_kver) {
@@ -401,25 +231,19 @@ static void applyRelo(void* insnsPtr, Elf64_Addr offset, int fd) {
     insn->src_reg = BPF_PSEUDO_MAP_FD;
 }
 
-static void applyMapRelo(ifstream& elfFile, vector<unique_fd> &mapFds, vector<codeSection>& cs) {
-    vector<string> mapNames;
+static void applyMapRelo(const ElfObject& elfObj, span<const string> mapNames,
+                         vector<unique_fd>& mapFds, vector<codeSection>& cs) {
+    for (size_t k = 0; k < cs.size(); k++) {
+        for (const auto& rel : cs[k].rel_data) {
+            int symIndex = ELF64_R_SYM(rel.r_info);
 
-    if (getSectionSymNames(elfFile, "maps", mapNames)) return;
-
-    for (int k = 0; k != (int)cs.size(); k++) {
-        Elf64_Rel* rel = (Elf64_Rel*)(cs[k].rel_data.data());
-        int n_rel = cs[k].rel_data.size() / sizeof(*rel);
-
-        for (int i = 0; i < n_rel; i++) {
-            int symIndex = ELF64_R_SYM(rel[i].r_info);
-            string symName;
-
-            if (getSymNameByIdx(elfFile, symIndex, symName)) return;
+            const char* symName = elfObj.getSymNameByIdx(symIndex);
+            if (!symName) return;
 
             // Find the map fd and apply relo
-            for (int j = 0; j < (int)mapNames.size(); j++) {
-                if (!mapNames[j].compare(symName)) {
-                    applyRelo(cs[k].data.data(), rel[i].r_offset, mapFds[j]);
+            for (size_t j = 0; j < mapNames.size(); j++) {
+                if (mapNames[j] == symName) {
+                    applyRelo(cs[k].data.data(), rel.r_offset, mapFds[j]);
                     break;
                 }
             }
@@ -430,19 +254,19 @@ static void applyMapRelo(ifstream& elfFile, vector<unique_fd> &mapFds, vector<co
 static bool loadCodeSections(const char* elfPath, vector<codeSection>& cs, const string& license) {
     string objName = pathToObjName(string(elfPath));
 
-    for (int i = 0; i < (int)cs.size(); i++) {
+    for (size_t i = 0; i < cs.size(); i++) {
         unique_fd& fd = cs[i].prog_fd;
         string name = cs[i].name;
 
         if (!cs[i].prog_def.has_value()) {
-            ALOGE("[%d] '%s' missing program definition! bad bpf.o build?", i, name.c_str());
+            ALOGE("[%zu] '%s' missing program definition! bad bpf.o build?", i, name.c_str());
             return false;
         }
 
         unsigned min_kver = cs[i].prog_def->min_kver;
         unsigned max_kver = cs[i].prog_def->max_kver;
         if (kernelVer < min_kver || kernelVer >= max_kver) {
-            ALOGD("skipping program cs[%d].name:%s min_kver:%x max_kver:%x (kver:%x)",
+            ALOGD("skipping program cs[%zu].name:%s min_kver:%x max_kver:%x (kver:%x)",
                   i, name.c_str(), min_kver, max_kver, kernelVer);
             continue;
         }
@@ -516,42 +340,43 @@ static bool loadCodeSections(const char* elfPath, vector<codeSection>& cs, const
     return true;
 }
 
-static bool loadProg(const char* elfPath, bool* isCritical) {
-    vector<char> license;
-    vector<char> critical;
+static bool loadProg(const char* elfPath, bool& isCritical) {
+    ElfObject elfObj(elfPath, /* sameDevice= */ false);
+    span<const char> license;
+    span<const char> critical;
     vector<codeSection> cs;
     vector<unique_fd> mapFds;
+    vector<string> mapNames;
 
-    if (!isCritical) return false;
-    *isCritical = false;
+    isCritical = elfObj.readSectionByName("critical", critical) && !critical.empty();
 
-    ifstream elfFile(elfPath, ios::in | ios::binary);
-    if (!elfFile.is_open()) return false;
+    string criticalStr = isCritical ?
+            string(critical.data(), strnlen(critical.data(), critical.size())) : "";
 
-    *isCritical = !readSectionByName("critical", elfFile, critical);
-
-    if (readSectionByName("license", elfFile, license)) {
+    if (!elfObj.readSectionByName("license", license) || license.empty()) {
         ALOGE("Couldn't find license in %s", elfPath);
         return false;
     }
 
-    ALOGI("Platform BpfLoader loading %s%s ELF object %s with license %s",
-          *isCritical ? "critical for " : "optional", *isCritical ? (char*)critical.data() : "",
-          elfPath, (char*)license.data());
+    string licenseStr(license.data(), strnlen(license.data(), license.size()));
 
-    if (readCodeSections(elfFile, cs)) {
+    ALOGI("Platform BpfLoader loading %s%s ELF object %s with license %s",
+          isCritical ? "critical for " : "optional", criticalStr.c_str(),
+          elfPath, licenseStr.c_str());
+
+    if (!readCodeSections(elfObj, cs)) {
         ALOGE("Couldn't read all code sections in %s", elfPath);
         return false;
     }
 
-    if (!createMaps(elfPath, elfFile, mapFds)) {
+    if (!createMaps(elfPath, elfObj, mapFds, mapNames)) {
         ALOGE("Failed to create maps for %s", elfPath);
         return false;
     }
 
-    applyMapRelo(elfFile, mapFds, cs);
+    applyMapRelo(elfObj, mapNames, mapFds, cs);
 
-    if (!loadCodeSections(elfPath, cs, string(license.data()))) {
+    if (!loadCodeSections(elfPath, cs, licenseStr)) {
         ALOGE("Failed to load programs");
         return false;
     }
@@ -573,7 +398,7 @@ static bool loadAllElfObjects() {
             progPath += s;
 
             bool critical;
-            if (!loadProg(progPath.c_str(), &critical)) {
+            if (!loadProg(progPath.c_str(), critical)) {
                 if (critical) success = false;
                 ALOGE("Failed to load object: %s", progPath.c_str());
             }

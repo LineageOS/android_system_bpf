@@ -39,7 +39,6 @@ cc_library {
     },
     shared_libs: [
         "libbase",
-        "libutils",
         "liblog",
     ],
     header_libs: [
@@ -76,15 +75,34 @@ rust_bindgen {
     ],
 }
 
+python_binary_host {
+    name: "wattson_lut_generator",
+    main: "wattson_lut_generator.py",
+    srcs: ["wattson_lut_generator.py"],
+}
+
+genrule {
+    name: "wattson_luts_generated",
+    tools: ["wattson_lut_generator"],
+    srcs: [
+        ":wattson_power_curves",
+        ":bpf_wattson_header",
+    ],
+    cmd: "$(location wattson_lut_generator) --out $(out) $(in)",
+    out: ["wattson_luts.rs"],
+}
+
 rust_defaults {
     name: "bpfloader_defaults",
     srcs: [
         "bpfloader.rs",
+        ":wattson_luts_generated",
     ],
     rustlibs: [
         "libbpf_android_bindgen",
         "libandroid_bpfprogs_flags",
         "libbackstage_power_flags_rust",
+        "libcpustats_flags",
         "libandroid_ids",
         "libandroid_logger",
         "libanyhow",
@@ -110,8 +128,16 @@ rust_binary {
         "timeInState.bpf",
         "dmabufIter.bpf",
         "bpfLockContention.bpf",
+        "wakeupsourcesIter.bpf",
+        "cpustats.bpf",
+        "kernel_telemetry_bpfs",
     ],
     arch: {
+        arm64: {
+            required: [
+                "wattson.bpf",
+            ],
+        },
         x86_64: {
             required: [
                 "cyclePerUid.bpf",

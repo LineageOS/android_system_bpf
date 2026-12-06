@@ -16,19 +16,24 @@
 
 //! BPF loader for system and vendor applications
 
+#[allow(dead_code, missing_docs)]
+pub mod wattson_luts {
+    include!(concat!(env!("OUT_DIR"), "/wattson_luts.rs"));
+}
+
 use android_ids::{AID_GRAPHICS, AID_MEDIA_RW, AID_ROOT, AID_SYSTEM};
 use android_logger::AndroidLogger;
 use anyhow::{anyhow, ensure};
 use libbpf_rs::{
-    set_print, AsRawLibbpf, MapCore, ObjectBuilder, OpenObject, OpenProgramMut, PrintLevel,
-    ProgramType,
+    AsRawLibbpf, MapCore, ObjectBuilder, OpenObject, OpenProgramMut, PrintLevel, ProgramType,
+    set_print,
 };
 use libbpf_sys::{bpf_map__autocreate, bpf_program__set_type};
 use libc::{
-    mode_t, uname, utsname, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IRWXU, S_ISVTX, S_IWGRP,
-    S_IWOTH, S_IWUSR,
+    S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IRWXU, S_ISVTX, S_IWGRP, S_IWOTH, S_IWUSR,
+    mode_t, uname, utsname,
 };
-use log::{debug, error, info, warn, Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
+use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError, debug, error, info, warn};
 use rustutils::android::system_properties;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
@@ -38,7 +43,7 @@ use std::{
     fs::{File, Permissions},
     io::{LineWriter, Write},
     os::fd::FromRawFd,
-    os::unix::fs::{chown, PermissionsExt},
+    os::unix::fs::{PermissionsExt, chown},
     panic,
     path::Path,
     sync::{Arc, Mutex},
@@ -50,6 +55,7 @@ const fn kver(a: u32, b: u32, c: u32) -> u32 {
 
 const KVER_NONE: u32 = kver(0, 0, 0);
 const KVER_6_1: u32 = kver(6, 1, 0);
+const KVER_6_12: u32 = kver(6, 12, 0);
 const KVER_INF: u32 = 0xFFFFFFFF;
 
 enum KernelLevel {
@@ -235,7 +241,44 @@ const BPF_FILE_DESC_DEFAULT: BpfFileDesc = BpfFileDesc {
 };
 
 // Sections like .rodata, .rodata.str1.1, etc. do not require pinning
-const OPTIONAL_SEC: &[&str] = &[".data", ".kconfig", ".rodata"];
+const OPTIONAL_SEC: &[&str] = &[".data", ".kconfig", ".rodata", ".inner"];
+
+const CPUSTATS_FILE: BpfFileDesc = BpfFileDesc {
+    filename: "/system/etc/bpf/cpustats/cpustats.bpf",
+    prefix: "cpustats/",
+    critical: false,
+    skip_on_user: false,
+    allow_missing: true,
+    maps: &[
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_enabled_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRO, "cpustats_ringbuf_reserve_failures_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_x86_perf_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRO, "cpu_stat_events_percpu"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_0"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_1"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_2"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_3"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_4"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_5"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_6"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_7"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_8"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_9"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_10"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_11"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_12"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_13"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_14"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpustats_ringbuf_15"),
+    ],
+    progs: &[
+        ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "bpf_prog_sched_switch_arm64") },
+        ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "bpf_prog_cpu_frequency") },
+        ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "bpf_prog_sched_switch_x86") },
+        ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "bpf_prog_sched_process_free") },
+        ProgDesc::new(GID_SYSTEM, "bpf_prog_test_inject"),
+    ],
+};
 
 const FILE_ARR: &[BpfFileDesc] = &[
     BpfFileDesc {
@@ -336,6 +379,12 @@ const FILE_ARR: &[BpfFileDesc] = &[
         progs: &[ProgDesc::new(GID_ROOT, "skfilter_ringbuf_test")],
         ..BPF_FILE_DESC_DEFAULT
     },
+    BpfFileDesc {
+        filename: "/system/etc/bpf/dmabuf/dmabufIter.bpf",
+        prefix: "dmabuf/",
+        progs: &[ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "iter_dmabuf") }],
+        ..BPF_FILE_DESC_DEFAULT
+    },
 ];
 
 #[cfg(target_arch = "x86_64")]
@@ -384,13 +433,6 @@ const KERNEL_WAKELOCK_DURATION_TEST_FILE: BpfFileDesc = BpfFileDesc {
     ..BPF_FILE_DESC_DEFAULT
 };
 
-const DMABUF_ITERATOR_FILE: BpfFileDesc = BpfFileDesc {
-    filename: "/system/etc/bpf/dmabuf/dmabufIter.bpf",
-    prefix: "dmabuf/",
-    progs: &[ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "iter_dmabuf") }],
-    ..BPF_FILE_DESC_DEFAULT
-};
-
 const LOCK_CONTENTION_FILE: BpfFileDesc = BpfFileDesc {
     filename: "/system/etc/bpf/lock_contention/bpfLockContention.bpf",
     prefix: "lock_contention/",
@@ -409,6 +451,40 @@ const LOCK_CONTENTION_FILE: BpfFileDesc = BpfFileDesc {
         ProgDesc {
             auto_attach: true,
             ..ProgDesc::new_kver(GID_SYSTEM, KVER_6_1, "tracepoint_lock_contention_end")
+        },
+    ],
+    ..BPF_FILE_DESC_DEFAULT
+};
+const WAKEUPSOURCES_ITERATOR_FILE: BpfFileDesc = BpfFileDesc {
+    filename: "/system/etc/bpf/wakeupsources/wakeupsourcesIter.bpf",
+    prefix: "wakeupsources/",
+    maps: &[MapDesc::new(GID_SYSTEM, PERM_GRW, "rb")],
+    progs: &[ProgDesc::new_kver(GID_SYSTEM, KVER_6_12, "iterate_wakeupsources")],
+    ..BPF_FILE_DESC_DEFAULT
+};
+
+const WATTSON_FILE: BpfFileDesc = BpfFileDesc {
+    filename: "/system/etc/bpf/wattson/wattson.bpf",
+    prefix: "wattson/",
+    maps: &[
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "global_soc_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "cpu_state_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "process_attribution_map"),
+        MapDesc::new(GID_SYSTEM, PERM_GRW, "processes_cache_map"),
+    ],
+    progs: &[
+        ProgDesc {
+            auto_attach: true,
+            ..ProgDesc::new_kver(GID_SYSTEM, KVER_6_1, "btf_cpu_frequency")
+        },
+        ProgDesc { auto_attach: true, ..ProgDesc::new_kver(GID_SYSTEM, KVER_6_1, "btf_cpu_idle") },
+        ProgDesc {
+            auto_attach: true,
+            ..ProgDesc::new_kver(GID_SYSTEM, KVER_6_1, "btf_devfreq_frequency")
+        },
+        ProgDesc {
+            auto_attach: true,
+            ..ProgDesc::new_kver(GID_SYSTEM, KVER_6_1, "btf_sched_switch")
         },
     ],
     ..BPF_FILE_DESC_DEFAULT
@@ -510,9 +586,8 @@ fn kernel_version() -> Result<u32, anyhow::Error> {
 fn set_skip_loading(
     open_file: &mut OpenObject,
     file_desc: &BpfFileDesc,
+    kvers: u32,
 ) -> Result<(), anyhow::Error> {
-    let kvers = kernel_version()?;
-
     for mut map in open_file.maps_mut() {
         let name =
             map.name().to_str().ok_or_else(|| anyhow!("Failed to parse map name into UTF-8"))?;
@@ -550,6 +625,73 @@ fn set_skip_loading(
     Ok(())
 }
 
+fn get_sanitized_soc_model() -> Result<String, anyhow::Error> {
+    let soc_model = system_properties::read("ro.soc.model")?.unwrap_or_default();
+    Ok(soc_model.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>())
+}
+
+fn get_num_possible_cpus() -> u32 {
+    if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/possible") {
+        let content = content.trim();
+        if let Some(pos) = content.find('-') {
+            if let Ok(max_id) = content[pos + 1..].parse::<u32>() {
+                return max_id + 1;
+            }
+        } else if let Ok(single_id) = content.parse::<u32>() {
+            return single_id + 1;
+        }
+    }
+    32
+}
+
+fn populate_wattson_lut(
+    open_file: &mut OpenObject,
+    model_sanitized: String,
+) -> Result<(), anyhow::Error> {
+    let lut = match wattson_luts::get_lut(&model_sanitized) {
+        Some(l) => l,
+        None => return Ok(()),
+    };
+
+    for mut map in open_file.maps_mut() {
+        let name = match map.name().to_str() {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        if name.ends_with(".rodata") {
+            if let Some(val) = map.initial_value_mut() {
+                let lut_size = std::mem::size_of::<wattson_luts::SocLut>();
+                if val.len() >= lut_size {
+                    // SAFETY: lut is a valid autogenerated SocLut structure
+                    let lut_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            lut as *const wattson_luts::SocLut as *const u8,
+                            lut_size,
+                        )
+                    };
+                    val[..lut_size].copy_from_slice(lut_bytes);
+
+                    let num_possible_cpus = get_num_possible_cpus();
+                    let offset = std::mem::offset_of!(wattson_luts::SocLut, num_cpus_in_system);
+                    val[offset..offset + 4].copy_from_slice(&num_possible_cpus.to_ne_bytes());
+                    info!(
+                        "Populated {} gWattsonLut (size: {}) with curves for {}, num_cpus: {}",
+                        name, lut_size, model_sanitized, num_possible_cpus
+                    );
+                } else {
+                    warn!(
+                        "Skipping unexpected section size for {}: {} bytes (expected >= {})",
+                        name,
+                        val.len(),
+                        lut_size
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_user_build() -> Result<bool, anyhow::Error> {
     if let Some(build_string) = system_properties::read("ro.build.type")? {
         Ok(build_string == "user")
@@ -558,9 +700,23 @@ fn is_user_build() -> Result<bool, anyhow::Error> {
     }
 }
 
-fn libbpf_worker(file_desc: &BpfFileDesc) -> Result<(), anyhow::Error> {
+fn libbpf_worker(file_desc: &BpfFileDesc, kvers: u32, is_user: bool) -> Result<(), anyhow::Error> {
     info!("Loading {}", file_desc.filename);
-    if file_desc.skip_on_user && is_user_build()? {
+    let is_wattson = file_desc.filename.contains("wattson");
+    let mut opt_wattson_model: Option<String> = None;
+    if is_wattson {
+        let model_sanitized = get_sanitized_soc_model()?;
+        if wattson_luts::get_lut(&model_sanitized).is_none() {
+            info!(
+                "No Wattson LUT found for SoC model: {}. Skipping Wattson loading completely.",
+                model_sanitized
+            );
+            return Ok(());
+        }
+        opt_wattson_model = Some(model_sanitized);
+    }
+
+    if file_desc.skip_on_user && is_user {
         info!("Skip loading {} on user build", file_desc.filename);
         return Ok(());
     }
@@ -582,9 +738,14 @@ fn libbpf_worker(file_desc: &BpfFileDesc) -> Result<(), anyhow::Error> {
     // libbpf's open_file attempts to infer the prog type based on the section name. But, some
     // section names are not recognized, so the program type must be set explicitly for them.
     set_prog_types(&mut open_file)?;
-    set_skip_loading(&mut open_file, file_desc)?;
+    set_skip_loading(&mut open_file, file_desc, kvers)?;
+    if is_wattson {
+        populate_wattson_lut(&mut open_file, opt_wattson_model.unwrap())?;
+    }
+
     let mut loaded_file = open_file.load()?;
 
+    let is_kernelstats = file_desc.prefix == "kernelstats/";
     let bpffs_path = "/sys/fs/bpf/".to_owned() + file_desc.prefix;
     create_dir(Path::new(&bpffs_path))?;
 
@@ -593,8 +754,14 @@ fn libbpf_worker(file_desc: &BpfFileDesc) -> Result<(), anyhow::Error> {
         let name =
             map.name().to_str().ok_or_else(|| anyhow!("Failed to parse map name into UTF-8"))?;
         let name = String::from(name);
-        for map_desc in file_desc.maps {
-            if map_desc.name == name {
+        let default_kernelstats_map = [MapDesc::new(GID_SYSTEM, PERM_GRW, "")];
+        let maps: &[MapDesc] = if is_kernelstats && file_desc.maps.is_empty() {
+            &default_kernelstats_map
+        } else {
+            file_desc.maps
+        };
+        for map_desc in maps {
+            if map_desc.name.is_empty() || map_desc.name == name {
                 desc_found = true;
                 // SAFETY: bpf_map__autocreate just returns the field value of libbpf struct
                 let autocreate = unsafe { bpf_map__autocreate(map.as_libbpf_object().as_ptr()) };
@@ -645,8 +812,15 @@ fn libbpf_worker(file_desc: &BpfFileDesc) -> Result<(), anyhow::Error> {
         let name =
             prog.name().to_str().ok_or_else(|| anyhow!("Failed to parse prog name into UTF-8"))?;
         let name = String::from(name);
-        for prog_desc in file_desc.progs {
-            if prog_desc.name == name {
+        let default_kernelstats_prog =
+            [ProgDesc { auto_attach: true, ..ProgDesc::new(GID_SYSTEM, "") }];
+        let progs: &[ProgDesc] = if is_kernelstats && file_desc.progs.is_empty() {
+            &default_kernelstats_prog
+        } else {
+            file_desc.progs
+        };
+        for prog_desc in progs {
+            if prog_desc.name.is_empty() || prog_desc.name == name {
                 desc_found = true;
                 if !prog.autoload() {
                     // This program is not loaded
@@ -709,10 +883,6 @@ fn get_file_vec() -> Vec<BpfFileDesc> {
         file_vec.push(KERNEL_WAKELOCK_DURATION_TEST_FILE);
     }
 
-    if android_bpfprogs_flags::load_dmabuf_iterator() {
-        file_vec.push(DMABUF_ITERATOR_FILE);
-    }
-
     if android_bpfprogs_flags::load_bpf_lock_contention() {
         file_vec.push(LOCK_CONTENTION_FILE);
     }
@@ -722,16 +892,54 @@ fn get_file_vec() -> Vec<BpfFileDesc> {
         file_vec.push(CYCLE_PER_UID_FILE);
     }
 
+    if android_bpfprogs_flags::use_bpf_wakeup_sources() {
+        file_vec.push(WAKEUPSOURCES_ITERATOR_FILE);
+    }
+
+    if android_bpfprogs_flags::wattson_on_device() {
+        let wattson_disabled =
+            system_properties::read_bool("persist.bpf.wattson.disable", false).unwrap_or(false);
+        if !wattson_disabled {
+            file_vec.push(WATTSON_FILE);
+        } else {
+            info!("Wattson BPF programs disabled via property");
+        }
+    }
+
+    if cpustats_flags::cpu_stats_migration_infra_enabled() {
+        file_vec.push(CPUSTATS_FILE);
+    }
+
+    // Automatically discover and load all BPF files under /system/etc/bpf/kernelstats/
+    if android_bpfprogs_flags::load_kernel_telemetry_bpf() {
+        if let Ok(entries) = fs::read_dir("/system/etc/bpf/kernelstats") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "bpf") {
+                    if let Some(filename) = path.to_str() {
+                        file_vec.push(BpfFileDesc {
+                            filename: Box::leak(filename.to_string().into_boxed_str()),
+                            prefix: "kernelstats/",
+                            ..BPF_FILE_DESC_DEFAULT
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     file_vec
 }
 
 fn load_libbpf_progs() {
     info!("Loading libbpf programs");
 
+    let kvers = kernel_version().unwrap_or(KVER_NONE);
+    let is_user = is_user_build().unwrap_or(false);
     let file_vec = get_file_vec();
 
     for file_desc in file_vec {
-        if let Err(e) = libbpf_worker(&file_desc) {
+        if let Err(e) = libbpf_worker(&file_desc, kvers, is_user) {
             if file_desc.critical {
                 panic!("Error when loading {0}: {e}", file_desc.filename);
             } else {

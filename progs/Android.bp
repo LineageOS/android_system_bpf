@@ -22,11 +22,6 @@ package {
     default_applicable_licenses: ["system_bpf_license"],
 }
 
-cc_library_headers {
-    name: "bpf_prog_headers",
-    export_include_dirs: ["include"],
-}
-
 libbpf_prog {
     name: "bpfRingbufProg.bpf",
     srcs: ["bpfRingbufProg.c"],
